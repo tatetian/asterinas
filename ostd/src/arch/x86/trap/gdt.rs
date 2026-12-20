@@ -3,6 +3,7 @@
 //! Configure the Global Descriptor Table (GDT).
 
 use core::{
+    arch::asm,
     cell::UnsafeCell,
     mem::offset_of,
     sync::atomic::{AtomicU64, Ordering},
@@ -30,11 +31,11 @@ use crate::{
     mm::Vaddr,
 };
 
-/// Initializes and loads the GDT and TSS.
+/// Initializes and loads the GDT and TSS, and disables the LDT.
 ///
 /// The caller should only call this method once in the boot context for each available processor.
 /// This is not a safety requirement, however, because calling this method again will do nothing
-/// more than load the GDT and TSS with the same contents.
+/// more than load the GDT and TSS with the same contents and disable the LDT again.
 ///
 /// # Safety
 ///
@@ -78,6 +79,16 @@ pub(super) unsafe fn init_on_cpu() {
     //
     // SAFETY: The selector points to the TSS descriptors in the GDT.
     unsafe { load_tss(TSS_SEL) };
+
+    // Disable the LDT.
+    //
+    // A processor reset leaves a usable LDT at address zero with a limit of 0xFFFF. If we kept it,
+    // the processor would take any user pages mapped there as segment descriptors. So OSTD's safety
+    // would depend on its clients never mapping the lowest 64 KiB of the user space.
+    //
+    // SAFETY: Loading a null selector only marks the LDT as invalid. No segment register refers to
+    // the LDT, since all of our selectors refer to the GDT.
+    unsafe { asm!("lldt {0:x}", in(reg) 0u16, options(nomem, nostack, preserves_flags)) };
 }
 
 /// Returns the current CPU's GDT base address.

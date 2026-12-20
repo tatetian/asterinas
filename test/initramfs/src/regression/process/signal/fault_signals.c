@@ -94,3 +94,43 @@ FN_TEST(br_exception_cannot_be_generated)
 			 WEXITSTATUS(status) == EXIT_SUCCESS);
 }
 END_TEST()
+
+// Selects the first entry in the LDT, with RPL 3.
+#define LDT_SELECTOR 0x7
+
+static void load_ds_from_ldt(void)
+{
+	asm volatile("mov %0, %%ds" : : "r"(LDT_SELECTOR));
+}
+
+static void query_access_rights_in_ldt(void)
+{
+	unsigned int rights;
+	unsigned char is_valid;
+
+	asm volatile("lar %2, %0\n\t"
+		     "setz %1"
+		     : "=r"(rights), "=q"(is_valid)
+		     : "r"(LDT_SELECTOR)
+		     : "cc");
+	exit(is_valid ? EXIT_FAILURE : EXIT_SUCCESS);
+}
+
+FN_TEST(no_ldt_by_default)
+{
+	pid_t pid;
+	int status;
+
+	TEST_CHILD_RECEIVE_FAULT_SIGNAL(load_ds_from_ldt, SIGSEGV);
+
+	// If there is no LDT, `lar` clears ZF. Otherwise, it accesses the LDT, which
+	// faults if the LDT is at an unmapped address.
+	pid = TEST_SUCC(fork());
+	if (pid == 0)
+		query_access_rights_in_ldt();
+
+	TEST_RES(waitpid(pid, &status, 0),
+		 _ret == pid && WIFEXITED(status) &&
+			 WEXITSTATUS(status) == EXIT_SUCCESS);
+}
+END_TEST()
