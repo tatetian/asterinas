@@ -9,10 +9,13 @@ use bitflags::bitflags;
 use ostd_pod::{FromZeros, IntoBytes};
 use spin::Once;
 use x86::bits64::segmentation::{rdfsbase, rdgsbase, swapgs, wrfsbase, wrgsbase};
-use x86_64::registers::{
-    control::{Cr0, Cr0Flags},
-    rflags::RFlags,
-    xcontrol::XCr0,
+use x86_64::{
+    VirtAddr,
+    registers::{
+        control::{Cr0, Cr0Flags},
+        rflags::RFlags,
+        xcontrol::XCr0,
+    },
 };
 
 use crate::{
@@ -106,12 +109,22 @@ pub struct GeneralRegs {
 }
 
 /// The user-mode FS base register.
+///
+/// The stored address is always canonical.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FsBase(usize);
 
 impl FsBase {
     /// Creates a new `FsBase` with the given address.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `addr` is not a canonical 48-bit address.
     pub fn new(addr: usize) -> Self {
+        assert!(
+            VirtAddr::try_new(addr as u64).is_ok(),
+            "non-canonical FS base"
+        );
         Self(addr)
     }
 
@@ -128,18 +141,29 @@ impl FsBase {
 
     /// Loads this struct's FS base onto the CPU.
     pub fn load(&self) {
-        // SAFETY: Writing the user FS base does not affect kernel code.
+        // SAFETY: The stored address is canonical, so the write cannot fault.
+        // The kernel does not use the user FS base.
         unsafe { wrfsbase(self.0 as u64) }
     }
 }
 
 /// The user-mode GS base register.
+///
+/// The stored address is always canonical.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GsBase(usize);
 
 impl GsBase {
     /// Creates a new `GsBase` with the given address.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `addr` is not a canonical 48-bit address.
     pub fn new(addr: usize) -> Self {
+        assert!(
+            VirtAddr::try_new(addr as u64).is_ok(),
+            "non-canonical GS base"
+        );
         Self(addr)
     }
 
@@ -165,11 +189,40 @@ impl GsBase {
         // SAFETY:
         // 1. In these steps, we have disabled the IRQ and are not using the kernel GS base.
         // 2. Writing the user GS base does not affect kernel code.
+        // 3. The stored address is canonical, so the write between SWAPGS instructions cannot fault.
         unsafe {
             swapgs();
             wrgsbase(self.0 as u64);
             swapgs();
         }
+    }
+}
+
+#[cfg(ktest)]
+mod base_tests {
+    use super::{FsBase, GsBase};
+    use crate::prelude::*;
+
+    #[ktest]
+    fn canonical_bases() {
+        for addr in [0, 0x0000_7fff_ffff_ffff, 0xffff_8000_0000_0000, usize::MAX] {
+            assert_eq!(FsBase::new(addr).addr(), addr);
+            assert_eq!(GsBase::new(addr).addr(), addr);
+        }
+        assert_eq!(FsBase::default().addr(), 0);
+        assert_eq!(GsBase::default().addr(), 0);
+    }
+
+    #[ktest]
+    #[should_panic(expected = "non-canonical FS base")]
+    fn noncanonical_fs_base() {
+        FsBase::new(0x0000_8000_0000_0000);
+    }
+
+    #[ktest]
+    #[should_panic(expected = "non-canonical GS base")]
+    fn noncanonical_gs_base() {
+        GsBase::new(0xffff_7fff_ffff_ffff);
     }
 }
 

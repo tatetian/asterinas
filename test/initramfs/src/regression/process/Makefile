@@ -18,6 +18,7 @@ SUBDIRS := \
 ifeq ($(HOST_PLATFORM), x86_64-linux)
 SUBDIRS += \
 	arch_prctl \
+	clone_tls \
 	fork
 endif
 

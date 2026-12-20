@@ -3,11 +3,14 @@
 use alloc::borrow::Cow;
 use core::{num::NonZeroU64, sync::atomic::Ordering};
 
-#[cfg(target_arch = "x86_64")]
-use ostd::arch::cpu::context::{FsBase, GsBase};
 use ostd::{
     arch::cpu::context::UserContext, cpu::CpuId, mm::VmIo, sync::RwArc, task::Task,
     user::UserContextApi,
+};
+#[cfg(target_arch = "x86_64")]
+use ostd::{
+    arch::cpu::context::{FsBase, GsBase},
+    mm::MAX_USERSPACE_VADDR,
 };
 
 use super::{
@@ -246,6 +249,14 @@ impl CloneArgs {
                 EOPNOTSUPP,
                 "ptrace clone events are not supported currently"
             ));
+        }
+
+        // Keep flag errors first, but reject TLS before creating any child resources.
+        // Linux uses the same limit and errno as ARCH_SET_FS.
+        #[cfg(target_arch = "x86_64")]
+        if clone_flags.contains(CloneFlags::CLONE_SETTLS) && self.tls >= MAX_USERSPACE_VADDR as u64
+        {
+            return Err(errno!(EPERM, "the TLS address is not in userspace"));
         }
 
         Ok(())
