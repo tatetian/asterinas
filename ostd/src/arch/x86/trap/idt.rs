@@ -13,7 +13,11 @@ use x86_64::{
 
 use crate::mm::Vaddr;
 
-global_asm!(include_str!("trap.S"));
+global_asm!(
+    include_str!("trap.S"),
+    KERNEL_CS = const super::gdt::KERNEL_CS.0,
+    KERNEL_SS = const super::gdt::KERNEL_SS.0,
+);
 
 const NUM_INTERRUPTS: usize = 256;
 
@@ -50,6 +54,19 @@ pub(super) fn init_on_cpu() {
             // SAFETY: The handler defined in `trap.S` has a correct signature to handle the
             // corresponding exception or interrupt.
             let opt = unsafe { entry.set_handler_addr(handler) };
+
+            let ist_index = match intr_no {
+                1 => Some(0),  // #DB
+                2 => Some(1),  // NMI
+                8 => Some(2),  // #DF
+                18 => Some(3), // #MC; deliberately not #VE.
+                _ => None,
+            };
+            if let Some(index) = ist_index {
+                // SAFETY: Every CPU initializes these distinct, permanent stacks
+                // in its TSS before loading this IDT. trap.S handles IST frames.
+                unsafe { opt.set_stack_index(index) };
+            }
 
             // Enable `int3` and `into` in the userspace.
             if intr_no == 3 || intr_no == 4 {

@@ -153,6 +153,11 @@ pub(super) struct RawUserContext {
 // SAFETY: The name does not collide with other symbols.
 #[unsafe(no_mangle)]
 unsafe extern "sysv64" fn trap_handler(f: &mut TrapFrame) {
+    // Faults on an IST must not schedule or IRET and unblock an active NMI.
+    if gdt::is_ist_frame(f) {
+        fatal_ist_exception(f);
+    }
+
     fn enable_local_if(cond: bool) {
         if cond {
             enable_local();
@@ -205,7 +210,121 @@ unsafe extern "sysv64" fn trap_handler(f: &mut TrapFrame) {
     }
 }
 
+// SAFETY: This symbol is only called by trap.S with a valid, exclusive frame,
+// kernel GS, a 16-byte-aligned stack and interrupts disabled.
+#[unsafe(no_mangle)]
+extern "sysv64" fn trap_ist_handler(f: &mut TrapFrame) {
+    if f.trap_num == 1 {
+        let dr6: usize;
+        // SAFETY: Reading DR6 in ring 0 has no side effects. All GPRs are saved.
+        unsafe { core::arch::asm!("mov {}, dr6", out(reg) dr6, options(nomem, nostack)) };
+        // The kernel never sets TF. MOV SS can defer a user step into any entry path,
+        // so consume single-step-only #DB at any kernel RIP, like Linux exc_debug_kernel.
+        const DR6_CAUSES: usize = 0xe00f;
+        const DR6_SINGLE_STEP: usize = 1 << 14;
+        const DR6_INACTIVE_LOW: usize = (1 << 11) | (1 << 16);
+        if dr6 & (DR6_CAUSES | DR6_INACTIVE_LOW) == DR6_SINGLE_STEP | DR6_INACTIVE_LOW {
+            f.rflags &= !(1 << 8);
+            // SAFETY: Clear debug status, retaining the architecturally fixed
+            // bits and setting the active-low RTM/BLD status to their reset state.
+            unsafe {
+                core::arch::asm!("mov dr6, {}", in(reg) 0xffff_0ff0usize, options(nomem, nostack));
+            }
+            // Leave user TF intact so a later user step can deliver SIGTRAP.
+            return;
+        }
+    }
+    fatal_ist_exception(f);
+}
+
+fn fatal_ist_exception(f: &TrapFrame) -> ! {
+    // Keep IRQs off and bypass task panic recovery: an IST cannot unwind into the task.
+    // FIXME: Console/backtrace locks can deadlock if the interrupted code holds them.
+    crate::early_println!(
+        "Fatal IST exception: {:#x?}; trapframe: {:#x?}",
+        CpuException::new(f.trap_num, f.error_code),
+        f
+    );
+    crate::panic::print_stack_trace();
+    crate::panic::abort();
+}
+
 /// User-space code segment selector value.
 pub const USER_CS_VALUE: usize = gdt::USER_CS.0 as usize;
 /// User-space stack segment selector value.
 pub const USER_SS_VALUE: usize = gdt::USER_SS.0 as usize;
+
+#[cfg(ktest)]
+mod test {
+    use core::arch::global_asm;
+
+    use ostd_macros::ktest;
+
+    global_asm!(
+        r#"
+        .text
+        .code64
+        .global trap_ist_probe
+        .type trap_ist_probe, @function
+        trap_ist_probe:
+            mov r11, rdx
+            mov ecx, 0xc0000101
+            rdmsr
+            shl rdx, 32
+            or rax, rdx
+            mov r8, rax
+            mov r10, cr4
+            mov rax, r10
+            and rax, rsi
+            mov cr4, rax
+            mov rax, rdi
+            mov rdx, rax
+            shr rdx, 32
+            wrmsr
+            pushfq
+            or qword ptr [rsp], 0x100
+            popfq
+            nop
+            pushfq
+            pop rsi
+            mov ecx, 0xc0000101
+            rdmsr
+            shl rdx, 32
+            or rax, rdx
+            mov r9, rax
+            mov rax, r8
+            mov rdx, rax
+            shr rdx, 32
+            wrmsr
+            mov cr4, r10
+            mov [r11], rsi
+            mov rax, r9
+            ret
+        .size trap_ist_probe, .-trap_ist_probe
+        "#
+    );
+
+    unsafe extern "C" {
+        fn trap_ist_probe(base: usize, cr4_mask: usize, flags: &mut usize) -> usize;
+    }
+
+    #[ktest]
+    fn ist_entry() {
+        let irq_guard = crate::irq::disable_local();
+        let kernel_base = super::gdt::tss_base(&irq_guard);
+        let swap_base = x86_64::registers::model_specific::KernelGsBase::read();
+        for mask in [usize::MAX, !(1 << 16)] {
+            for base in [kernel_base, 0, 0x1234_5000, 0xffff_8000_1234_5000] {
+                let mut flags = 0;
+                // SAFETY: IRQs are disabled. The probe restores GS and CR4 before returning,
+                // and only assembly and the single-step handler run while GS is changed.
+                assert_eq!(unsafe { trap_ist_probe(base, mask, &mut flags) }, base);
+                assert_eq!(flags & 0x100, 0);
+                assert_eq!(
+                    x86_64::registers::model_specific::KernelGsBase::read(),
+                    swap_base
+                );
+            }
+        }
+    }
+}
