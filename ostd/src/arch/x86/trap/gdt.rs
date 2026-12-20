@@ -46,6 +46,21 @@ pub(super) unsafe fn init_on_cpu() {
 
     let tss_ptr = UnsafeCell::raw_get(LOCAL_TSS.as_ptr());
 
+    // SAFETY: This CPU's static storage is mapped, and no traps or preemption can
+    // occur during initialization. The stacks and TSS remain live forever.
+    unsafe {
+        let stacks = UnsafeCell::raw_get(IST_STACKS.as_ptr()).cast::<IstStack>();
+        for index in 0..4 {
+            let stack = stacks.add(index);
+            let top = core::ptr::addr_of_mut!((*stack).cpu_local_base);
+            top.write(tss_ptr as usize);
+            core::ptr::addr_of_mut!((*tss_ptr).interrupt_stack_table)
+                .cast::<VirtAddr>()
+                .add(index)
+                .write_unaligned(VirtAddr::new(top as u64));
+        }
+    }
+
     // FIXME: The segment limit in the descriptor created by `tss_segment_unchecked` does not
     // include the I/O port bitmap.
 
@@ -100,8 +115,8 @@ pub(in crate::arch) fn tss_base(_guard: &DisabledLocalIrqGuard) -> Vaddr {
 // this and treat the beginning of the CPU-local area as a TSS for loading and saving the kernel
 // stack!
 //
-// No other special initialization is required because the kernel stack information is stored in
-// the TSS when we start the userspace program. However, to ensure the store's safety, we should
+// The IST pointers are initialized before loading the IDT. The task stack information is stored
+// in the TSS when we start the userspace program. To ensure the stores' safety, we should
 // wrap the TSS in an `UnsafeCell`. See `syscall.S` for details.
 //
 // SAFETY: This is properly handled in the linker script.
@@ -111,6 +126,32 @@ static LOCAL_TSS: StaticCpuLocal<UnsafeCell<TaskStateSegment>> = {
     // SAFETY: The `.cpu_local_tss` section is part of the CPU-local area.
     unsafe { CpuLocal::__new_static(tss) }
 };
+
+// Static CPU-local storage is mapped even before APs activate the kernel page table.
+// Pattern-filled stacks used 26,616 bytes (debug) and 12,360 bytes (release) in fatal NMI
+// diagnostics, including the stack trace. 64 KiB is the smallest power of two >= twice the maximum.
+// FIXME: Add guard pages. Overflow currently corrupts the preceding CPU-local object or IST.
+const IST_STACK_SIZE: usize = 64 * 1024;
+
+#[repr(C, align(16))]
+struct IstStack {
+    bytes: [u8; IST_STACK_SIZE],
+    // trap.S finds these two words above the hardware frame. TSS is at GS:0.
+    cpu_local_base: usize,
+    busy: usize,
+}
+
+cpu_local! {
+    static IST_STACKS: UnsafeCell<[IstStack; 4]> = UnsafeCell::new([const {
+        IstStack { bytes: [0; IST_STACK_SIZE], cpu_local_base: 0, busy: 0 }
+    }; 4]);
+}
+
+/// Whether a kernel trap frame lies on one of this CPU's IST stacks.
+pub(super) fn is_ist_frame(frame: &super::TrapFrame) -> bool {
+    let start = UnsafeCell::raw_get(IST_STACKS.as_ptr()) as usize;
+    (start..start + size_of::<[IstStack; 4]>()).contains(&(core::ptr::from_ref(frame) as usize))
+}
 
 #[repr(C)]
 struct Gdt {
@@ -169,7 +210,7 @@ const UDATA: u64 = 0x00CF_F300_0000_FFFF;
 
 pub(in crate::arch) const KERNEL_CS: SegmentSelector =
     SegmentSelector::new(1, PrivilegeLevel::Ring0);
-const KERNEL_SS: SegmentSelector = SegmentSelector::new(2, PrivilegeLevel::Ring0);
+pub(super) const KERNEL_SS: SegmentSelector = SegmentSelector::new(2, PrivilegeLevel::Ring0);
 const_assert!(KERNEL_CS.0 & OFFSET_MASK == offset_of!(Gdt, kcode64) as u16);
 const_assert!(KERNEL_SS.0 & OFFSET_MASK == offset_of!(Gdt, kdata) as u16);
 
