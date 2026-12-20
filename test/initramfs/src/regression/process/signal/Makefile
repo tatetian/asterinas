@@ -6,6 +6,7 @@ C_OBJS_FILTER += \
 	sigaltstack \
 	signal_fpu \
 	signal_rflags_df \
+	signal_sigreturn \
 	signal_test \
 	sigtrap
 endif
