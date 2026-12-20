@@ -27,13 +27,13 @@ use x86_64::{
 };
 
 use super::{RawUserContext, gdt};
-use crate::{irq::DisabledLocalIrqGuard, mm::PagingConstsTrait};
+use crate::{arch::mm::PagingConsts, irq::DisabledLocalIrqGuard, mm::PagingConstsTrait};
 
 global_asm!(
     include_str!("syscall.S"),
     USER_CS = const gdt::USER_CS.0,
     USER_SS = const gdt::USER_SS.0,
-    ADDRESS_WIDTH = const crate::arch::mm::PagingConsts::ADDRESS_WIDTH,
+    ADDRESS_WIDTH = const PagingConsts::ADDRESS_WIDTH,
 );
 
 /// # Safety
@@ -114,12 +114,21 @@ impl RawUserContext {
     ///
     /// If the trap was triggered by `syscall` instruction, the `trap_num` will be set to `0x100`.
     ///
-    /// If `trap_num` is `0x100`, it will go user by `sysret` (`rcx` and `r11` are dropped),
-    /// otherwise it will use `iret`.
+    /// A non-canonical RIP is reported as #GP without entering user space.
     pub(in crate::arch) fn run(&mut self, _guard: &DisabledLocalIrqGuard) {
-        // Return to userspace with interrupts disabled. Otherwise, interrupts
-        // after executing `swapgs` will mess up the CPU state.
+        // IRETQ faults in ring 0 for a non-canonical RIP, after switching GS and the stack.
+        // Report #GP(0) on the unchanged user registers instead.
+        const SHIFT: usize = usize::BITS as usize - PagingConsts::ADDRESS_WIDTH;
+        let rip = self.general.rip as isize;
+        if (rip << SHIFT >> SHIFT) != rip {
+            self.trap_num = 13;
+            self.error_code = 0;
+            return;
+        }
 
+        // SAFETY: RIP is canonical, and UserContext restricts RFLAGS to safe values.
+        // The assembly uses fixed user selectors. The guard keeps IRQs disabled
+        // across the stack and GS switch. Neither return instruction checks the saved RSP.
         unsafe { syscall_return(self) };
     }
 }

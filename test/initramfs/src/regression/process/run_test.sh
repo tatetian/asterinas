@@ -77,6 +77,7 @@ if [ "$(uname -m)" = "x86_64" ]; then
     ./signal/sigaltstack
     ./signal/signal_fpu
     ./signal/signal_rflags_df
+    ./signal/signal_sigreturn
     ./signal/signal_test
     ./signal/sigtrap
 fi
