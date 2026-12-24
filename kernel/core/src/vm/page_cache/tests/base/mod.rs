@@ -25,12 +25,12 @@ pub(super) struct TestThread<T> {
 }
 
 impl<T> TestThread<T> {
-    /// Returns whether the thread has exited, including after a panic.
+    /// Returns whether the thread has exited.
     pub(super) fn has_finished(&self) -> bool {
         self.thread.is_exited()
     }
 
-    /// Waits for the thread to exit and returns its result, failing on timeout or panic.
+    /// Waits for the thread to exit and returns its result, failing on timeout.
     #[track_caller]
     pub(super) fn join(self) -> T {
         wait_until(

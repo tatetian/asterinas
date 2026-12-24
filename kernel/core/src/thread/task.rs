@@ -9,7 +9,7 @@ use ostd::{
     user::{ReturnReason, UserContextApi, UserMode, UserModeHooks},
 };
 
-use super::{Thread, oops};
+use super::Thread;
 use crate::{
     context::current_userspace,
     cpu::LinuxAbi,
@@ -122,17 +122,11 @@ pub(crate) fn create_new_user_task(
         }
     };
 
-    let user_task_func = move || user_task_entry(*user_ctx);
-
-    TaskOptions::new(move || {
-        // TODO: If a kernel "oops" is caught, we should kill the entire
-        // process rather than just ending the thread.
-        let _ = oops::catch_panics_as_oops(user_task_func);
-    })
-    .data(thread_ref)
-    .local_data(thread_local)
-    .build()
-    .expect("spawn task failed")
+    TaskOptions::new(move || user_task_entry(*user_ctx))
+        .data(thread_ref)
+        .local_data(thread_local)
+        .build()
+        .expect("spawn task failed")
 }
 
 impl UserModeHooks for Context<'_> {
