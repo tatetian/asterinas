@@ -50,6 +50,7 @@ pub mod fs;
 mod init;
 mod ipc;
 mod net;
+mod panic;
 pub mod power;
 pub mod prelude;
 pub mod process;

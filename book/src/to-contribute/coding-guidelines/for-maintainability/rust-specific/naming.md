@@ -44,7 +44,7 @@ as if it were a data object misleads readers.
 // Good — clearly a callable
 let task_fn = self.func.take().unwrap();
 let thread_fn = move || {
-    let _ = oops::catch_panics_as_oops(task_fn);
+    task_fn();
     current_thread!().exit();
 };
 
