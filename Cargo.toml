@@ -299,12 +299,15 @@ syn = { version = "2.0.77", features = ["full", "parsing", "fold", "visit-mut"] 
 # Cargo only looks at the profile settings
 # in the Cargo.toml manifest at the root of the workspace
 
-[profile.dev]
-panic = "unwind"
+# The kernel aborts on panic,
+# which is the default panic strategy of the bare-metal targets it is built for.
+# So the `dev` and `release` profiles leave the panic strategy unset.
+# Kernel-mode unit tests are the exception:
+# `cargo osdk test` passes `-C panic=unwind`
+# so that the test runner can catch the panic of a failing test.
 
 [profile.release]
 lto = "thin"
-panic = "unwind"
 
 # Release profile configuration with Link Time Optimization (LTO) enabled.
 #
