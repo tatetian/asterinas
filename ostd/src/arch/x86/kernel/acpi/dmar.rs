@@ -3,7 +3,7 @@
 #![expect(dead_code)]
 
 use alloc::vec::Vec;
-use core::{fmt::Debug, slice::Iter};
+use core::fmt::Debug;
 
 use acpi::{
     AcpiTable,
@@ -128,7 +128,13 @@ impl Dmar {
         })
     }
 
-    pub(in crate::arch) fn remapping_iter(&self) -> Iter<'_, Remapping> {
-        self.remapping_structures.iter()
+    /// Returns the DMA remapping hardware units in the order in which they are reported.
+    pub(in crate::arch) fn drhd_iter(&self) -> impl DoubleEndedIterator<Item = &Drhd> {
+        self.remapping_structures
+            .iter()
+            .filter_map(|remapping| match remapping {
+                Remapping::Drhd(drhd) => Some(drhd),
+                _ => None,
+            })
     }
 }

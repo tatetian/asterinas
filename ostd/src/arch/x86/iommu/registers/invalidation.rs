@@ -39,8 +39,9 @@ impl InvalidationRegisters {
     pub(super) unsafe fn new(base: NonNull<u8>) -> Self {
         let offset = {
             // SAFETY: The safety is upheld by the caller.
-            let extended_capability =
-                unsafe { VolatileRef::new_read_only(base.add(0x10).cast::<u64>()) };
+            let extended_capability = unsafe {
+                VolatileRef::new_read_only(base.add(ExtendedCapability::REG_OFFSET).cast::<u64>())
+            };
             let extend_cap = ExtendedCapability::new(extended_capability.as_ptr().read());
             extend_cap.iotlb_register_offset() as usize * 16
         };

@@ -8,6 +8,9 @@ use bitflags::bitflags;
 pub(in crate::arch::iommu) struct Capability(u64);
 
 impl Capability {
+    /// The offset in bytes of the register relative to the register base address.
+    pub(in crate::arch::iommu) const REG_OFFSET: usize = 0x08;
+
     /// Create Capability from `value`
     pub(in crate::arch::iommu) const fn new(value: u64) -> Self {
         Self(value)
