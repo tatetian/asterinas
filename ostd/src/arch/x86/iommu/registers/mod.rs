@@ -8,8 +8,9 @@ mod extended_cap;
 mod invalidation;
 mod status;
 
-use core::ptr::NonNull;
+use core::{ops::Range, ptr::NonNull};
 
+use align_ext::AlignExt;
 use bit_field::BitField;
 pub(super) use capability::{Capability, CapabilitySagaw};
 use command::GlobalCommand;
@@ -36,11 +37,11 @@ use crate::{
                 descriptor::{InterruptEntryCache, InvalidationWait},
             },
         },
-        kernel::acpi::dmar::{Dmar, Remapping},
+        kernel::acpi::{dmar::Dmar, remapping::Drhd},
     },
     debug,
-    io::IoMemAllocatorBuilder,
-    mm::{PAGE_SIZE, paddr_to_vaddr},
+    io::{IoMem, IoMemAllocatorBuilder, Sensitive},
+    mm::{CachePolicy, PAGE_SIZE, Paddr, PageFlags},
     sync::{LocalIrqDisabled, SpinLock},
 };
 
@@ -262,45 +263,87 @@ impl IommuRegisters {
         }
     }
 
+    /// Reserves the registers of a remapping unit, so that peripheral drivers cannot access them.
+    ///
+    /// This method returns the physical address range of the registers.
+    fn reserve_registers(drhd: &Drhd, io_mem_builder: &IoMemAllocatorBuilder) -> Range<Paddr> {
+        let base_address = drhd.register_base_addr() as usize;
+        assert_ne!(base_address, 0, "IOMMU address should not be zero");
+
+        // The unit may not be in the linear mapping, so create a temporary mapping to access it.
+        let first_page = io_mem_builder.reserve(
+            base_address..base_address + PAGE_SIZE,
+            CachePolicy::Uncacheable,
+        );
+        // SAFETY: We trust the ACPI tables, so this is the first page of the registers of an IOMMU.
+        // The offsets are valid and reading the capability registers does not have side effects.
+        let (capability, extended_capability) = unsafe {
+            (
+                Capability::new(first_page.read_once(Capability::REG_OFFSET)),
+                ExtendedCapability::new(first_page.read_once(ExtendedCapability::REG_OFFSET)),
+            )
+        };
+
+        // Old firmware does not report the size. But the unit itself reports the offsets of the
+        // registers that may not be in the first page.
+        let size = drhd
+            .register_set_size_bytes()
+            .max(used_register_size_bytes(&capability, &extended_capability).align_up(PAGE_SIZE));
+        if size > PAGE_SIZE {
+            io_mem_builder.remove(base_address + PAGE_SIZE..base_address + size);
+        }
+
+        base_address..base_address + size
+    }
+
     /// Creates an instance from base address
     fn new(io_mem_builder: &IoMemAllocatorBuilder) -> Option<Self> {
         let dmar = Dmar::new()?;
         debug!("DMAR: {:#x?}", dmar);
 
-        let base_address = dmar
-            .remapping_iter()
-            // TODO: Add support for multiple DMA remapping hardware unit definitions (DRHDs). Note
-            // that we use `rev()` here to select the last one, since DRHDs that control specific
-            // devices tend to be reported first.
-            //
-            // For example, Intel(R) Virtualization Technology for Directed I/O (Revision 5.0), 8.4
-            // DMA Remapping Hardware Unit Definition Structure says "If a DRHD structure with
-            // INCLUDE_PCI_ALL flag Set is reported for a Segment, it must be enumerated by BIOS
-            // after all other DRHD structures for the same Segment".
-            .rev()
-            .find_map(|remapping| match remapping {
-                Remapping::Drhd(drhd) => Some(drhd.register_base_addr()),
-                _ => None,
-            })
-            .expect("no DRHD structure found in the DMAR table");
-        assert_ne!(base_address, 0, "IOMMU address should not be zero");
-        debug!("base address: {:#x?}", base_address);
+        // Reserve the registers of all the units, including those that we don't use.
+        //
+        // TODO: Add support for multiple DMA remapping hardware unit definitions (DRHDs). Note
+        // that we select the last one here, since DRHDs that control specific devices tend to be
+        // reported first.
+        //
+        // For example, Intel(R) Virtualization Technology for Directed I/O (Revision 5.0), 8.4
+        // DMA Remapping Hardware Unit Definition Structure says "If a DRHD structure with
+        // INCLUDE_PCI_ALL flag Set is reported for a Segment, it must be enumerated by BIOS
+        // after all other DRHD structures for the same Segment".
+        let mut last_registers = None;
+        for drhd in dmar.drhd_iter() {
+            last_registers = Some(Self::reserve_registers(drhd, io_mem_builder));
+        }
+        let registers = last_registers.expect("no DRHD structure found in the DMAR table");
+        debug!("registers: {:#x?}", registers);
 
-        io_mem_builder.remove(base_address as usize..(base_address as usize + PAGE_SIZE));
-        let base = NonNull::new(paddr_to_vaddr(base_address as usize) as *mut u8).unwrap();
+        // The registers may not be in the linear mapping, so map them separately.
+        //
+        // SAFETY:
+        // 1. The kernel page table is activated because `io_mem_builder` exists.
+        // 2. We trust the ACPI tables, so the registers are in the I/O memory region.
+        // 3. The I/O memory is `Sensitive`.
+        let io_mem =
+            unsafe { IoMem::<Sensitive>::new(registers, PageFlags::RW, CachePolicy::Uncacheable) };
+        let base = NonNull::new(io_mem.leak()).unwrap();
 
         // SAFETY:
         // - We trust the ACPI tables (as well as the DRHD in them), from which the base address is
-        //   obtained, so it is a valid IOMMU base address.
-        // - `io_mem_builder.remove()` guarantees that we have exclusive ownership of all the IOMMU
-        //   registers.
+        //   obtained, so it is a valid IOMMU base address. All the registers are mapped forever.
+        // - `reserve_registers` guarantees that we have exclusive ownership of all the IOMMU
+        //   registers, including those at the offsets that the capability registers report.
         let iommu_regs = unsafe {
             fault::init(base);
 
             Self {
                 version: VolatileRef::new_read_only(base.cast::<u32>()),
-                capability: VolatileRef::new_read_only(base.add(0x08).cast::<u64>()),
-                extended_capability: VolatileRef::new_read_only(base.add(0x10).cast::<u64>()),
+                capability: VolatileRef::new_read_only(
+                    base.add(Capability::REG_OFFSET).cast::<u64>(),
+                ),
+                extended_capability: VolatileRef::new_read_only(
+                    base.add(ExtendedCapability::REG_OFFSET).cast::<u64>(),
+                ),
                 global_command: VolatileRef::new_restricted(
                     WriteOnly,
                     base.add(0x18).cast::<u32>(),
@@ -326,10 +369,53 @@ impl IommuRegisters {
     }
 }
 
+/// Returns the size in bytes of the area that contains all the registers we may use.
+fn used_register_size_bytes(
+    capability: &Capability,
+    extended_capability: &ExtendedCapability,
+) -> usize {
+    // Each fault recording register has 16 bytes.
+    let fault_recording_end =
+        (capability.fault_recording_register_offset() + capability.fault_recording_number() + 1)
+            * 16;
+    // There are two IOTLB registers, each of which has 8 bytes.
+    let iotlb_end = (extended_capability.iotlb_register_offset() + 1) * 16;
+
+    fault_recording_end.max(iotlb_end) as usize
+}
+
 pub(super) static IOMMU_REGS: Once<SpinLock<IommuRegisters, LocalIrqDisabled>> = Once::new();
 
 pub(super) fn init(io_mem_builder: &IoMemAllocatorBuilder) -> Result<(), IommuError> {
     let iommu_regs = IommuRegisters::new(io_mem_builder).ok_or(IommuError::NoIommu)?;
     IOMMU_REGS.call_once(|| SpinLock::new(iommu_regs));
     Ok(())
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use crate::prelude::ktest;
+
+    #[ktest]
+    fn used_register_size_covers_registers_at_reported_offsets() {
+        let used_size =
+            |fault_recording_offset: u64, num_fault_recording: u64, iotlb_offset: u64| {
+                used_register_size_bytes(
+                    &Capability::new(
+                        (fault_recording_offset / 16) << 24 | (num_fault_recording - 1) << 40,
+                    ),
+                    &ExtendedCapability::new((iotlb_offset / 16) << 8),
+                )
+            };
+
+        // All the registers are in the first page.
+        assert_eq!(used_size(0x220, 1, 0xf0), 0x230);
+        assert_eq!(used_size(0x220, 1, 0x500), 0x510);
+        // The fault recording registers start in the first page and end in the second page.
+        assert_eq!(used_size(0xff0, 2, 0xf0), 0x1010);
+        // The registers are in the following pages.
+        assert_eq!(used_size(0x3ff0, 256, 0xf0), 0x4ff0);
+        assert_eq!(used_size(0x220, 1, 0x3ff0), 0x4000);
+    }
 }

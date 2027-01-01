@@ -45,7 +45,7 @@ impl FaultEventRegisters {
             let base = base_register_vaddr;
             (
                 // capability
-                VolatileRef::new_read_only(base.add(0x08).cast::<u64>()),
+                VolatileRef::new_read_only(base.add(Capability::REG_OFFSET).cast::<u64>()),
                 // status
                 VolatileRef::new(base.add(0x34).cast::<u32>()),
                 // control

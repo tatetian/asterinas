@@ -98,6 +98,10 @@ pub unsafe trait AnyStorage<T> {
 /// reference to the inner object, the object is always the one in the original
 /// core (when the reference is created), no matter which core the code is
 /// currently running on.
+//
+// `repr(transparent)` is necessary because the x86-64 boot code and the CPU use the address of the
+// TSS variable as that of the TSS itself.
+#[repr(transparent)]
 pub struct CpuLocal<T, S: AnyStorage<T>> {
     storage: S,
     phantom: PhantomData<T>,
@@ -231,9 +235,11 @@ pub(crate) unsafe fn copy_bsp_for_ap(num_cpus: usize) {
 
     // Allocate the CPU-local storage segments for APs.
     for res_addr_mut in res.iter_mut() {
-        let nbytes = (bsp_end_va - bsp_base_va).align_up(PAGE_SIZE);
-        let ap_pages =
-            allocator::early_alloc(Layout::from_size_align(nbytes, PAGE_SIZE).unwrap()).unwrap();
+        let nbytes = bsp_end_va - bsp_base_va;
+        let ap_pages = allocator::early_alloc(
+            Layout::from_size_align(nbytes.align_up(PAGE_SIZE), PAGE_SIZE).unwrap(),
+        )
+        .unwrap();
         let ap_pages_ptr = paddr_to_vaddr(ap_pages) as *mut u8;
 
         // SAFETY:

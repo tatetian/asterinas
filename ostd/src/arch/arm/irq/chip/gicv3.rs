@@ -57,6 +57,8 @@ impl Gic {
         let (mut distributor, mut redistributor) =
             unsafe { Self::find_distributor_and_redistrbutors(node, io_mem_allocator_builder) };
 
+        Self::remove_its(node, io_mem_allocator_builder);
+
         distributor.init();
         redistributor.init();
 
@@ -177,6 +179,42 @@ impl Gic {
         };
 
         (distributor, redistributor)
+    }
+
+    /// Removes access to the I/O memory of the Interrupt Translation Services (ITSes).
+    ///
+    /// We do not support ITSes yet. But they must not be available to drivers because an ITS can be
+    /// programmed to write to arbitrary physical memory.
+    ///
+    /// # Panics
+    ///
+    /// This method panics if there is an ITS whose addresses need to be translated. Otherwise, we
+    /// would remove the wrong range and leave the ITS available to drivers.
+    fn remove_its(node: FdtNode, io_mem_allocator_builder: &IoMemAllocatorBuilder) {
+        // An empty `ranges` property means that the addresses of the child nodes are the same as
+        // those of the parent node.
+        let is_identity_mapped = node
+            .property("ranges")
+            .is_some_and(|ranges| ranges.value.is_empty());
+
+        let its_nodes = node.children().filter(|child| {
+            child
+                .compatible()
+                .is_some_and(|compatible| compatible.all().any(|c| c == "arm,gic-v3-its"))
+        });
+
+        for reg in its_nodes.filter_map(|its_node| its_node.reg()).flatten() {
+            assert!(
+                is_identity_mapped,
+                "Translating the address of GIC ITS is not supported"
+            );
+
+            let addr = reg.starting_address as usize;
+            let size = reg
+                .size
+                .expect("Incomplete 'reg' property found in GIC ITS node");
+            io_mem_allocator_builder.remove(addr..addr + size);
+        }
     }
 
     fn init_cpu_interfaces() {

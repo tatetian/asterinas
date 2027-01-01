@@ -74,6 +74,9 @@ macro_rules! cpu_local {
 ///
 /// Such a CPU-local storage is not intended to be allocated directly.
 /// Use the `cpu_local` macro instead.
+//
+// `repr(transparent)` is necessary because we use the address of the storage as that of the object.
+#[repr(transparent)]
 pub struct StaticStorage<T: 'static>(T);
 
 impl<T: 'static> StaticStorage<T> {

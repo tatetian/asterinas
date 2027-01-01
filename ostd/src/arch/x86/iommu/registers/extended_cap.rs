@@ -7,6 +7,9 @@ use bitflags::bitflags;
 pub(in crate::arch::iommu) struct ExtendedCapability(u64);
 
 impl ExtendedCapability {
+    /// The offset in bytes of the register relative to the register base address.
+    pub(super) const REG_OFFSET: usize = 0x10;
+
     /// Creates ExtendedCapability from `value`
     pub(super) const fn new(value: u64) -> Self {
         Self(value)

@@ -108,7 +108,7 @@ unsafe impl GlobalAlloc for AllocDispatch {
             return core::ptr::null_mut();
         };
 
-        if required_slot.size() != slot.size()
+        if required_slot != slot.info()
             || slot.size() < layout.size()
             || !(slot.as_ptr() as Vaddr).is_multiple_of(layout.align())
         {
@@ -134,8 +134,8 @@ unsafe impl GlobalAlloc for AllocDispatch {
         };
 
         // SAFETY: The validity of the pointer is guaranteed by the caller. The
-        // size must match the size of the slot when it was allocated, since we
-        // require `slot_size_from_layout` to be idempotent.
+        // type and size must match those of the slot when it was allocated, since
+        // `alloc` checks them and we require `slot_size_from_layout` to be idempotent.
         let slot = unsafe { HeapSlot::new(NonNull::new_unchecked(ptr), required_slot) };
         let res = get_global_heap_allocator().dealloc(slot);
 

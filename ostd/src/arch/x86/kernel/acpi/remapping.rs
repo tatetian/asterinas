@@ -28,6 +28,17 @@ impl Drhd {
     pub(in crate::arch) fn register_base_addr(&self) -> u64 {
         self.header.register_base_addr
     }
+
+    /// Returns the size in bytes of the register set as reported by the firmware.
+    ///
+    /// The field is reserved as zero before Intel(R) Virtualization Technology for Directed I/O
+    /// (Revision 4.0), in which case this returns the minimum size (i.e., 4 KiB).
+    pub(in crate::arch) fn register_set_size_bytes(&self) -> usize {
+        // "Bits 3:0: Indicates the size of the remapping hardware register set for this
+        // remapping unit. If the value in this field is N, the size of the register set is 2^N
+        // 4 KB pages (2^(N+12) bytes)."
+        0x1000 << (self.header.size & 0xF)
+    }
 }
 
 #[repr(C)]

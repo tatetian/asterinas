@@ -7,6 +7,7 @@ use crate::{
     mm::{
         FrameAllocOptions, MAX_USERSPACE_VADDR, PAGE_SIZE,
         kspace::{KernelPtConfig, LINEAR_MAPPING_BASE_VADDR},
+        paddr_to_vaddr,
         page_prop::{CachePolicy, PageFlags},
         vm_space::VmItem,
     },
@@ -1085,7 +1086,10 @@ mod protection_and_query {
 }
 
 mod boot_pt {
-    use super::*;
+    use super::{
+        test_utils::{TestPtConfig, VeryHugePagingConsts},
+        *,
+    };
     use crate::mm::page_table::boot_pt::BootPageTable;
 
     #[ktest]
@@ -1187,5 +1191,55 @@ mod boot_pt {
             unsafe { page_walk::<KernelPtConfig>(root_paddr, from2 + 2) },
             Some((to_phys2 + 2, expected_prop2_protected))
         );
+    }
+
+    #[ktest]
+    fn protect_base_page_splits_huge_page() {
+        const LEVEL: PagingLevel = 3;
+        const HUGE_SIZE: usize = page_size::<VeryHugePagingConsts>(LEVEL);
+
+        let root_frame = FrameAllocOptions::new().alloc_frame().unwrap();
+        let root_paddr = root_frame.paddr();
+        let mut boot_pt = BootPageTable::<PageTableEntry, VeryHugePagingConsts>::new(root_paddr);
+
+        // Use the first entry of each page table to reach the one that maps the huge page.
+        let mut frames = Vec::new();
+        let mut pt_paddr = root_paddr;
+        for level in (LEVEL + 1..=VeryHugePagingConsts::NR_LEVELS).rev() {
+            let child = FrameAllocOptions::new().alloc_frame().unwrap();
+            let pte = PageTableEntry::from_repr(
+                &PteScalar::PageTable(child.paddr(), PageTableFlags::empty()),
+                level,
+            );
+            // SAFETY: The frame is a page table that is never activated and exclusively owned by us.
+            unsafe { (paddr_to_vaddr(pt_paddr) as *mut PageTableEntry).write(pte) };
+            pt_paddr = child.paddr();
+            frames.push(child);
+        }
+        let to_phys = HUGE_SIZE;
+        let prop = PageProperty::new_user(PageFlags::RW, CachePolicy::Writeback);
+        let pte = PageTableEntry::from_repr(&PteScalar::Mapped(to_phys, prop), LEVEL);
+        // SAFETY: The same as above.
+        unsafe { (paddr_to_vaddr(pt_paddr) as *mut PageTableEntry).write(pte) };
+
+        // Protect a page that is neither in the first page nor in the first smaller huge page.
+        let offset = page_size::<VeryHugePagingConsts>(LEVEL - 1) * 3 + PAGE_SIZE * 5;
+        // SAFETY: The page table is never activated.
+        unsafe { boot_pt.protect_base_page(offset, |prop| prop.flags = PageFlags::R) };
+
+        // Only the properties of the page should change. All translations should be preserved.
+        for (va, flags) in [
+            (0, PageFlags::RW),
+            (offset - PAGE_SIZE, PageFlags::RW),
+            (offset, PageFlags::R),
+            (offset + PAGE_SIZE, PageFlags::RW),
+            (HUGE_SIZE - PAGE_SIZE, PageFlags::RW),
+        ] {
+            // SAFETY: The page table is valid and alive.
+            let (paddr, prop) = unsafe { page_walk::<TestPtConfig>(root_paddr, va) }.unwrap();
+            assert_eq!(paddr, to_phys + va);
+            // Some architectures always set other flags, such as `ACCESSED`.
+            assert_eq!(prop.flags & PageFlags::RWX, flags);
+        }
     }
 }

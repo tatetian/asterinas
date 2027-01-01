@@ -21,8 +21,6 @@ use crate::{
 
 global_asm!(include_str!("bsp_boot.S"));
 
-static EFI_SYSTEM_TABLE: Once<&'static EfiSystemTable> = Once::new();
-
 /// The Flattened Device Tree of the platform.
 pub static DEVICE_TREE: Once<Fdt> = Once::new();
 
@@ -30,8 +28,8 @@ fn parse_bootloader_name() -> &'static str {
     "Unknown"
 }
 
-fn parse_initramfs() -> Option<&'static [u8]> {
-    let (start, end) = parse_initramfs_range()?;
+fn parse_initramfs(systab: &EfiSystemTable) -> Option<&'static [u8]> {
+    let (start, end) = systab.initrd()?.range()?;
 
     let base_va = paddr_to_vaddr(start);
     let length = end - start;
@@ -50,7 +48,11 @@ fn parse_framebuffer_info() -> Option<BootloaderFramebufferArg> {
     None
 }
 
-fn parse_memory_regions(device_tree_paddr: usize) -> MemoryRegionArray {
+fn parse_memory_regions(
+    systab: &EfiSystemTable,
+    device_tree_paddr: usize,
+    cmdline_region: MemoryRegion,
+) -> MemoryRegionArray {
     let mut regions = MemoryRegionArray::new();
 
     let device_tree = DEVICE_TREE.get().unwrap();
@@ -100,7 +102,7 @@ fn parse_memory_regions(device_tree_paddr: usize) -> MemoryRegionArray {
     regions.push(MemoryRegion::kernel()).unwrap();
 
     // Add the initramfs region.
-    if let Some((start, end)) = parse_initramfs_range() {
+    if let Some((start, end)) = systab.initrd().and_then(|initrd| initrd.range()) {
         regions
             .push(MemoryRegion::new(
                 start,
@@ -119,11 +121,10 @@ fn parse_memory_regions(device_tree_paddr: usize) -> MemoryRegionArray {
         ))
         .unwrap();
 
-    regions.into_non_overlapping()
-}
+    // Add the kernel command line region.
+    regions.push(cmdline_region).unwrap();
 
-fn parse_initramfs_range() -> Option<(usize, usize)> {
-    EFI_SYSTEM_TABLE.get().unwrap().initrd()?.range()
+    regions.into_non_overlapping()
 }
 
 /// Checks the LoongArch CPU configuration using `cpucfg` instruction.
@@ -158,9 +159,9 @@ unsafe extern "C" fn loongarch_boot(
     check_cpu_config();
 
     let systab_ptr = paddr_to_vaddr(systab_paddr) as *const EfiSystemTable;
-    // SAFETY: The caller ensures the correctness of `systab_paddr`.
+    // SAFETY: The caller ensures the correctness of `systab_paddr`. We do not use the reference after
+    // this function calls `start_kernel`, which may reuse the memory.
     let systab = unsafe { &*(systab_ptr) };
-    EFI_SYSTEM_TABLE.call_once(|| systab);
 
     let device_tree_paddr = systab.device_tree().expect("device tree not found");
     let device_tree_ptr = paddr_to_vaddr(device_tree_paddr) as *const u8;
@@ -170,18 +171,24 @@ unsafe extern "C" fn loongarch_boot(
     DEVICE_TREE.call_once(|| fdt);
 
     let cmdline_ptr = paddr_to_vaddr(cmdline_paddr) as *const i8;
-    // SAFETY: The caller ensures the correctness of `cmdline_paddr`.
-    let cmdline = unsafe { CStr::from_ptr(cmdline_ptr) }.to_str();
+    // SAFETY: The caller ensures the correctness of `cmdline_paddr`. We reserve the command line
+    // region in `parse_memory_regions`, so it will live as an immutable reference for `'static`.
+    let cmdline: &'static CStr = unsafe { CStr::from_ptr(cmdline_ptr) };
+    let cmdline_region = MemoryRegion::new(
+        cmdline_paddr,
+        cmdline.count_bytes() + 1,
+        MemoryRegionType::Module,
+    );
 
     use crate::boot::{EARLY_INFO, EarlyBootInfo, start_kernel};
 
     EARLY_INFO.call_once(|| EarlyBootInfo {
         bootloader_name: parse_bootloader_name(),
-        kernel_cmdline: cmdline.unwrap_or(""),
-        initramfs: parse_initramfs(),
+        kernel_cmdline: cmdline.to_str().unwrap_or(""),
+        initramfs: parse_initramfs(systab),
         acpi_arg: parse_acpi_arg(),
         framebuffer_arg: parse_framebuffer_info(),
-        memory_regions: parse_memory_regions(device_tree_paddr),
+        memory_regions: parse_memory_regions(systab, device_tree_paddr, cmdline_region),
     });
 
     // SAFETY: The safety is guaranteed by the safety preconditions and the fact that we call it

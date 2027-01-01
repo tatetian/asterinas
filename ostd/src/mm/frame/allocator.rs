@@ -255,6 +255,9 @@ pub(super) struct EarlyFrameAllocator {
     // is the largest region above 4G.
     max_range: Range<Paddr>,
     max_end: Paddr,
+
+    // Whether `max_range` is in the linear mapping, so it can be used.
+    is_max_range_mapped: bool,
 }
 
 /// The global frame allocator in the early boot phase.
@@ -314,7 +317,19 @@ impl EarlyFrameAllocator {
             under_4g_end: under_4g_range.start,
             max_range: max_range.clone(),
             max_end: max_range.start,
+            // On x86-64, the boot page table only maps the first 4 GiB of the physical memory
+            // until `super::meta::init` extends the mapping. On other architectures, it is
+            // large enough from the beginning.
+            is_max_range_mapped: cfg!(not(target_arch = "x86_64")),
         }
+    }
+
+    /// Starts to allocate frames from the region above 4 GiB as well.
+    ///
+    /// The caller should have added the region to the linear mapping.
+    #[cfg(any(ktest, target_arch = "x86_64"))]
+    pub(super) fn set_max_range_mapped(&mut self) {
+        self.is_max_range_mapped = true;
     }
 
     /// Allocates a contiguous range of frames.
@@ -322,9 +337,15 @@ impl EarlyFrameAllocator {
         let size = layout.size().align_up(PAGE_SIZE);
         let align = layout.align().max(PAGE_SIZE);
 
+        let max_range_end = if self.is_max_range_mapped {
+            self.max_range.end
+        } else {
+            self.max_range.start
+        };
+
         for (tail, end) in [
             (&mut self.under_4g_end, self.under_4g_range.end),
-            (&mut self.max_end, self.max_range.end),
+            (&mut self.max_end, max_range_end),
         ] {
             let allocated = tail.align_up(align);
             if let Some(allocated_end) = allocated.checked_add(size)
@@ -389,4 +410,33 @@ pub(crate) fn early_alloc(layout: Layout) -> Option<Paddr> {
 pub(crate) unsafe fn init_early_allocator() {
     let mut early_allocator = EARLY_ALLOCATOR.lock();
     *early_allocator = Some(EarlyFrameAllocator::new());
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use crate::prelude::ktest;
+
+    #[ktest]
+    fn early_alloc_above_4g_only_if_mapped() {
+        const PADDR4G: Paddr = 0x1_0000_0000;
+
+        let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
+        // The allocator does not access the frames, so these ranges can be arbitrary.
+        let mut allocator = EarlyFrameAllocator {
+            under_4g_range: 0..PAGE_SIZE,
+            under_4g_end: 0,
+            max_range: PADDR4G..PADDR4G + PAGE_SIZE,
+            max_end: PADDR4G,
+            is_max_range_mapped: false,
+        };
+
+        assert_eq!(allocator.alloc(layout), Some(0));
+        assert_eq!(allocator.alloc(layout), None);
+
+        // The failed allocation should not consume the range.
+        allocator.set_max_range_mapped();
+        assert_eq!(allocator.alloc(layout), Some(PADDR4G));
+        assert_eq!(allocator.alloc(layout), None);
+    }
 }

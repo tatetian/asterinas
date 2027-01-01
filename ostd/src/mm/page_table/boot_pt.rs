@@ -25,6 +25,7 @@ use crate::{
         },
         nr_subpage_per_huge, paddr_to_vaddr,
         page_prop::PageTableFlags,
+        page_size,
         page_table::PteScalar,
     },
     sync::SpinLock,
@@ -249,7 +250,7 @@ impl<E: PteTrait, C: PagingConstsTrait> BootPageTable<E, C> {
                         // SAFETY: The pointer to the entry is valid to write.
                         unsafe {
                             nxt_ptr.write(E::from_repr(
-                                &PteScalar::Mapped(huge_pa + i * C::BASE_PAGE_SIZE, prop),
+                                &PteScalar::Mapped(huge_pa + i * page_size::<C>(level - 1), prop),
                                 level - 1,
                             ))
                         };
