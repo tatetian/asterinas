@@ -814,10 +814,17 @@ pub(in crate::arch) fn enable_essential_features() {
         let mut cr0 = Cr0::read();
         cr0.remove(Cr0Flags::TASK_SWITCHED | Cr0Flags::EMULATE_COPROCESSOR);
 
+        // SAFETY: Clearing the flags makes FPU instructions available. Then we can initialize the FPU,
+        // which resets its registers, but the kernel code does not use them.
         unsafe {
             Cr0::write(cr0);
             // Flush out any pending x87 state.
-            core::arch::asm!("fninit");
+            core::arch::asm!(
+                "fninit",
+                out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+                out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _,
+                options(nomem, nostack),
+            );
         }
     }
 }
