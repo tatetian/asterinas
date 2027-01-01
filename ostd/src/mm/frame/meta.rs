@@ -655,4 +655,10 @@ fn add_temp_linear_mapping(max_paddr: Paddr) {
         })
         .unwrap();
     }
+
+    allocator::EARLY_ALLOCATOR
+        .lock()
+        .as_mut()
+        .unwrap()
+        .set_max_range_mapped();
 }
