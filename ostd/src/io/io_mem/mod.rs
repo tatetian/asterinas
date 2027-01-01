@@ -208,6 +208,16 @@ impl IoMem<Sensitive> {
         // SAFETY: The safety of the write operation's semantics is upheld by the caller.
         unsafe { write_once(ptr, *value) };
     }
+
+    /// Leaks the I/O memory and returns the pointer to its start.
+    ///
+    /// The I/O memory will be mapped forever.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn leak(self) -> *mut u8 {
+        let ptr = self.base() as *mut u8;
+        core::mem::forget(self);
+        ptr
+    }
 }
 
 impl IoMem<Insensitive> {

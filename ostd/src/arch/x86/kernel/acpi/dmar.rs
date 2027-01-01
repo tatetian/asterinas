@@ -129,7 +129,7 @@ impl Dmar {
     }
 
     /// Returns the DMA remapping hardware units in the order in which they are reported.
-    pub(in crate::arch) fn drhd_iter(&self) -> impl DoubleEndedIterator<Item = &Drhd> {
+    pub(in crate::arch) fn drhd_iter(&self) -> impl Iterator<Item = &Drhd> {
         self.remapping_structures
             .iter()
             .filter_map(|remapping| match remapping {

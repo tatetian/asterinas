@@ -8,7 +8,7 @@ mod extended_cap;
 mod invalidation;
 mod status;
 
-use core::ptr::NonNull;
+use core::{ops::Range, ptr::NonNull};
 
 use align_ext::AlignExt;
 use bit_field::BitField;
@@ -40,8 +40,8 @@ use crate::{
         kernel::acpi::{dmar::Dmar, remapping::Drhd},
     },
     debug,
-    io::IoMemAllocatorBuilder,
-    mm::{CachePolicy, PAGE_SIZE, paddr_to_vaddr},
+    io::{IoMem, IoMemAllocatorBuilder, Sensitive},
+    mm::{CachePolicy, PAGE_SIZE, Paddr, PageFlags},
     sync::{LocalIrqDisabled, SpinLock},
 };
 
@@ -264,7 +264,9 @@ impl IommuRegisters {
     }
 
     /// Reserves the registers of a remapping unit, so that peripheral drivers cannot access them.
-    fn reserve_registers(drhd: &Drhd, io_mem_builder: &IoMemAllocatorBuilder) {
+    ///
+    /// This method returns the physical address range of the registers.
+    fn reserve_registers(drhd: &Drhd, io_mem_builder: &IoMemAllocatorBuilder) -> Range<Paddr> {
         let base_address = drhd.register_base_addr() as usize;
         assert_ne!(base_address, 0, "IOMMU address should not be zero");
 
@@ -290,6 +292,8 @@ impl IommuRegisters {
         if size > PAGE_SIZE {
             io_mem_builder.remove(base_address + PAGE_SIZE..base_address + size);
         }
+
+        base_address..base_address + size
     }
 
     /// Creates an instance from base address
@@ -298,30 +302,35 @@ impl IommuRegisters {
         debug!("DMAR: {:#x?}", dmar);
 
         // Reserve the registers of all the units, including those that we don't use.
-        for drhd in dmar.drhd_iter() {
-            Self::reserve_registers(drhd, io_mem_builder);
-        }
-
+        //
         // TODO: Add support for multiple DMA remapping hardware unit definitions (DRHDs). Note
-        // that we use `next_back()` here to select the last one, since DRHDs that control specific
-        // devices tend to be reported first.
+        // that we select the last one here, since DRHDs that control specific devices tend to be
+        // reported first.
         //
         // For example, Intel(R) Virtualization Technology for Directed I/O (Revision 5.0), 8.4
         // DMA Remapping Hardware Unit Definition Structure says "If a DRHD structure with
         // INCLUDE_PCI_ALL flag Set is reported for a Segment, it must be enumerated by BIOS
         // after all other DRHD structures for the same Segment".
-        let drhd = dmar
-            .drhd_iter()
-            .next_back()
-            .expect("no DRHD structure found in the DMAR table");
-        let base_address = drhd.register_base_addr() as usize;
-        debug!("base address: {:#x?}", base_address);
+        let mut last_registers = None;
+        for drhd in dmar.drhd_iter() {
+            last_registers = Some(Self::reserve_registers(drhd, io_mem_builder));
+        }
+        let registers = last_registers.expect("no DRHD structure found in the DMAR table");
+        debug!("registers: {:#x?}", registers);
 
-        let base = NonNull::new(paddr_to_vaddr(base_address) as *mut u8).unwrap();
+        // The registers may not be in the linear mapping, so map them separately.
+        //
+        // SAFETY:
+        // 1. The kernel page table is activated because `io_mem_builder` exists.
+        // 2. We trust the ACPI tables, so the registers are in the I/O memory region.
+        // 3. The I/O memory is `Sensitive`.
+        let io_mem =
+            unsafe { IoMem::<Sensitive>::new(registers, PageFlags::RW, CachePolicy::Uncacheable) };
+        let base = NonNull::new(io_mem.leak()).unwrap();
 
         // SAFETY:
         // - We trust the ACPI tables (as well as the DRHD in them), from which the base address is
-        //   obtained, so it is a valid IOMMU base address.
+        //   obtained, so it is a valid IOMMU base address. All the registers are mapped forever.
         // - `reserve_registers` guarantees that we have exclusive ownership of all the IOMMU
         //   registers, including those at the offsets that the capability registers report.
         let iommu_regs = unsafe {
