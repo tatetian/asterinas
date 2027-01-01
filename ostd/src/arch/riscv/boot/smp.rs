@@ -2,7 +2,10 @@
 
 //! Multiprocessor Boot Support
 
-use core::arch::global_asm;
+use core::{
+    arch::global_asm,
+    sync::atomic::{self, Ordering},
+};
 
 use fdt::standard_nodes::Cpu;
 
@@ -116,6 +119,10 @@ fn for_each_hart_id(mut f: impl FnMut(u32)) {
 unsafe fn bringup_ap(hart_id: u32) {
     crate::info!("Starting hart {}", hart_id);
 
+    // The hart reads what we have written so far, including non-atomic variables.
+    // So make sure that it can see our writes once it is started.
+    atomic::fence(Ordering::SeqCst);
+
     // Use SBI to start the hart directly at the AP boot code
     let result = sbi_rt::hart_start(
         hart_id as usize,
@@ -179,8 +186,8 @@ fn get_ap_boot_start_addr() -> Paddr {
 
 fn get_bootstrap_hart_id() -> u32 {
     // SAFETY: This function is only called after `riscv_boot` has written the
-    // ID. There must be a fence after the write if we are APs, and no other
-    // writes happen after that so it's safe to read.
+    // ID. If we are APs, the fence in `bringup_ap` makes the write visible to
+    // us. No other writes happen after that so it's safe to read.
     unsafe { super::BOOTSTRAP_HART_ID }
 }
 
