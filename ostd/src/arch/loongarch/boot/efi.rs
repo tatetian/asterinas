@@ -74,11 +74,6 @@ pub(super) struct EfiSystemTable {
     tables: *const EfiConfigurationTable,
 }
 
-// SAFETY: The `EfiSystemTable` structure is only accessed in a read-only manner
-// during early EFI initialization. The raw pointers it contains are not written
-// to across threads, so it is safe to mark this type as thread-safe.
-unsafe impl Sync for EfiSystemTable {}
-
 impl EfiSystemTable {
     fn table(&self, guid: &EfiGuid) -> Option<&EfiConfigurationTable> {
         for i in 0..self.nr_tables as usize {
